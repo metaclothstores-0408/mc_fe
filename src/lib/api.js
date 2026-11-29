@@ -1,89 +1,55 @@
+import { getAccessToken, clearAuth } from "./storage";
+
 const API_BASE =
-
   import.meta.env.VITE_API_BASE_URL ||
-
   "http://localhost:8080";
 
-
-
 function getActiveUserId() {
-
   try {
-
     const raw = localStorage.getItem("mc_user_v1");
-
     if (raw) {
-
       const u = JSON.parse(raw);
-
       if (u && u.id && u.id !== "local-user") return String(u.id);
-
     }
-
   } catch (_) {}
-
   return null;
-
 }
 
-
-
 async function request(path, options = {}) {
-
-  const token = localStorage.getItem("accessToken");
-
+  const token = getAccessToken();
   const userId = getActiveUserId();
 
-
-
   const headers = {
-
     "Content-Type": "application/json",
-
     ...(userId ? { "X-User-Id": userId } : {}),
-
     ...(options.headers || {}),
-
   };
 
-
-
   if (token) {
-
     headers.Authorization = `Bearer ${token}`;
-
   }
 
-
-
   const response = await fetch(`${API_BASE}${path}`, {
-
     ...options,
-
     headers,
-
   });
 
-
-
   if (!response.ok) {
+    if (response.status === 401 || (response.status === 403 && token)) {
+      console.warn(`[Auth] Session invalid or expired (${response.status}) on ${path}. Clearing local auth.`);
+      clearAuth();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("mc_auth_expired", { detail: { path, status: response.status } }));
+      }
+    }
 
     let message = "Request failed";
-
-
-
     try {
-
       const data = await response.json();
-
       message = data.message || data.error || message;
-
     } catch (_) {}
 
-
-
     throw new Error(message);
-
   }
 
 

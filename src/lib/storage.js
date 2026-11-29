@@ -65,7 +65,27 @@ export function saveOrders(orders) {
   }
 }
 
+export function isTokenExpired(token) {
+  if (!token || typeof token !== "string") return true;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return true;
+    const payload = JSON.parse(atob(parts[1]));
+    if (!payload.exp) return false;
+    // Buffer by 30 seconds to prevent edge-of-expiry race conditions
+    return (Date.now() / 1000) >= (payload.exp - 30);
+  } catch {
+    return true;
+  }
+}
+
 export function getUser() {
+  const token = localStorage.getItem(ACCESS_TOKEN_KEY);
+  if (token && isTokenExpired(token)) {
+    console.warn("Stored token expired during getUser. Purging stale auth.");
+    clearAuth();
+    return null;
+  }
   try {
     return JSON.parse(localStorage.getItem(USER_KEY) || "null");
   } catch {
@@ -78,7 +98,14 @@ export function saveUser(user) {
 }
 
 export function getAccessToken() {
-  return localStorage.getItem(ACCESS_TOKEN_KEY);
+  const token = localStorage.getItem(ACCESS_TOKEN_KEY);
+  if (!token) return null;
+  if (isTokenExpired(token)) {
+    console.warn("Stored access token has expired. Purging stale auth.");
+    clearAuth();
+    return null;
+  }
+  return token;
 }
 
 export function saveAccessToken(token) {

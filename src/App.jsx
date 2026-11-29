@@ -35,6 +35,15 @@ export default function App() {
       console.warn("Cart persistence error:", e);
     }
   }, [cart]);
+
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      setUser(null);
+      notify("Session expired. Please sign in again.");
+    };
+    window.addEventListener("mc_auth_expired", handleAuthExpired);
+    return () => window.removeEventListener("mc_auth_expired", handleAuthExpired);
+  }, []);
   const notify = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(""), 2600);
