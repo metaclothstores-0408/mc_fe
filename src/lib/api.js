@@ -284,6 +284,12 @@ export const api = {
 
 
 
+  getAdminOrderProgress: () =>
+
+    request("/api/v1/admin/orders/progress"),
+
+
+
   updateOrderStatus: (id, status) =>
 
     request(`/api/v1/admin/orders/${id}/status`, {
