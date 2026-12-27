@@ -1,13 +1,13 @@
-import React, { Suspense, useEffect, useMemo, useState, useRef } from "react";
+import React, { Suspense, useEffect, useMemo, useState, useRef, useCallback } from "react";
 import { Canvas, useThree } from "@react-three/fiber";
 import { OrbitControls, useGLTF, ContactShadows } from "@react-three/drei";
+import { Crop, RotateCcw, Check, Move } from "lucide-react";
 import * as THREE from "three";
 
 const CLASSIC_MODEL_URL = "/models/tshirt.glb";
 const OVERSIZED_MODEL_URL = "/models/Oversized_Tshirt.glb";
 
 // Indian/Tirupur cotton chest specifications (in inches):
-// S: 38" chest | M: 40" chest | L: 42" chest | XL: 44" chest | XXL: 46" chest
 export const SIZE_SPECS = {
   S:   { label: "S", chest: 38, widthFactor: 0.93, depthFactor: 0.94 },
   M:   { label: "M", chest: 40, widthFactor: 1.00, depthFactor: 1.00 },
@@ -24,7 +24,6 @@ export const GARMENT_PROFILES = {
   SPORTS:     { label: "Sports Jersey", widthMul: 0.98, lengthMul: 1.0 }
 };
 
-// Pick black/white text so custom text stays readable on any garment color.
 function readableTextColor(hex) {
   const c = (hex || "#000000").replace("#", "");
   const r = parseInt(c.substr(0, 2), 16);
@@ -34,39 +33,41 @@ function readableTextColor(hex) {
   return lum > 0.6 ? "#111111" : "#ffffff";
 }
 
-// Calibrated zone transforms for both classic and oversized streetwear 3D models
 function zoneTransform(zoneId, isOversized = true, collarDistanceInches = 2.5) {
-  // In streetwear printing, 2.5" below collar is standard placement.
-  // Each inch difference shifts the 3D model plane along Y.
-  const diffInches = (collarDistanceInches - 2.5);
+  const diffInches = collarDistanceInches - 2.5;
 
   if (isOversized) {
-    const yShift = diffInches * 0.254; // 1 inch = 0.254 units in Oversized_Tshirt.glb
+    const yShift = diffInches * 0.254;
     switch (zoneId) {
       case "POCKET_LEFT":
-        return { position: [-1.05, 0.45 - (diffInches * 0.15), 1.14], rotation: [0, 0, 0], size: 1.35 };
+        return { position: [-1.05, 0.45 - diffInches * 0.15, 1.14], rotation: [0, 0, 0], size: 1.35, unitsPerInch: 0.254 };
       case "CHEST_CENTER":
-        return { position: [0, -0.15 - yShift, 1.18], rotation: [0, 0, 0], size: 3.8 };
+        return { position: [0, -0.15 - yShift, 1.18], rotation: [0, 0, 0], size: 3.8, unitsPerInch: 0.254 };
       case "BACK_PRINT":
       case "BACK_FULL":
       default:
-        // Base center at -0.22 puts top of 4.10 high graphic at Y = 1.83 (2.5 inches below Y=2.45 back collar band)
-        return { position: [0, -0.22 - yShift, -1.45], rotation: [0, Math.PI, 0], size: 4.1 };
+        return { position: [0, -0.22 - yShift, -1.45], rotation: [0, Math.PI, 0], size: 4.1, unitsPerInch: 0.254 };
     }
   }
 
-  // Classic regular-fit model (tshirt.glb)
   const yShiftClassic = diffInches * 0.896;
   switch (zoneId) {
     case "POCKET_LEFT":
-      return { position: [-3.8, 0.6 - (diffInches * 0.5), 4.95], rotation: [0, 0, 0], size: 4.8 };
+      return { position: [-3.8, 0.6 - diffInches * 0.5, 4.95], rotation: [0, 0, 0], size: 4.8, unitsPerInch: 0.896 };
     case "CHEST_CENTER":
-      return { position: [0, 0.0 - yShiftClassic, 5.02], rotation: [0, 0, 0], size: 13.5 };
+      return { position: [0, 0.0 - yShiftClassic, 5.02], rotation: [0, 0, 0], size: 13.5, unitsPerInch: 0.896 };
     case "BACK_PRINT":
     case "BACK_FULL":
     default:
-      return { position: [0, -0.30 - yShiftClassic, -5.32], rotation: [0, Math.PI, 0], size: 14.5 };
+      return { position: [0, -0.30 - yShiftClassic, -5.32], rotation: [0, Math.PI, 0], size: 14.5, unitsPerInch: 0.896 };
   }
+}
+
+function visualScaleFactor(rawVisual) {
+  const v = Math.max(0.3, Math.min(2.0, Number(rawVisual) || 1));
+  if (v <= 1.0) return v;
+  // Compress visual expansion past 1.0 so 2.0x (11.7" full A3) fills the torso without clipping sleeves
+  return 1.0 + (v - 1.0) * 0.38;
 }
 
 const FONT_WEIGHT = {
@@ -80,44 +81,162 @@ const FONT_WEIGHT = {
   "Courier New": "700",
 };
 
-function ShirtModel({ 
-  color, 
-  avatar, 
-  text, 
-  font, 
-  fontSize, 
-  zone, 
-  printScale, 
-  size = "M", 
-  garmentType = "OVERSIZED",
-  collarDistanceInches = 2.5
+/**
+ * Crisp 3D selection box with 4 corner resize handles (uses thin bars so thickness works identically on all WebGL GPUs).
+ */
+function SelectionOverlay({
+  width,
+  height,
+  z = 0.045,
+  isSelected,
+  isHovered,
+  onHandlePointerDown,
+  borderColor = "#38bdf8",
+  handleScale = 1,
 }) {
+  if (!isSelected && !isHovered) return null;
+
+  const halfW = width / 2;
+  const halfH = height / 2;
+  const stroke = Math.max(0.025, Math.min(width, height) * 0.011) * handleScale;
+  const handleSize = Math.max(0.18, Math.min(width, height) * 0.085) * handleScale;
+  const borderOpacity = isSelected ? 0.95 : 0.55;
+  const color = isSelected ? borderColor : "#ffffff";
+
+  const corners = [
+    { key: "nw", x: -halfW, y: halfH, cursor: "nwse-resize" },
+    { key: "ne", x: halfW, y: halfH, cursor: "nesw-resize" },
+    { key: "sw", x: -halfW, y: -halfH, cursor: "nesw-resize" },
+    { key: "se", x: halfW, y: -halfH, cursor: "nwse-resize" },
+  ];
+
+  return (
+    <group position={[0, 0, z]}>
+      {/* Border bars */}
+      <mesh position={[0, halfH, 0]} renderOrder={24}>
+        <planeGeometry args={[width + stroke, stroke]} />
+        <meshBasicMaterial color={color} transparent opacity={borderOpacity} depthTest={false} depthWrite={false} toneMapped={false} />
+      </mesh>
+      <mesh position={[0, -halfH, 0]} renderOrder={24}>
+        <planeGeometry args={[width + stroke, stroke]} />
+        <meshBasicMaterial color={color} transparent opacity={borderOpacity} depthTest={false} depthWrite={false} toneMapped={false} />
+      </mesh>
+      <mesh position={[-halfW, 0, 0]} renderOrder={24}>
+        <planeGeometry args={[stroke, height + stroke]} />
+        <meshBasicMaterial color={color} transparent opacity={borderOpacity} depthTest={false} depthWrite={false} toneMapped={false} />
+      </mesh>
+      <mesh position={[halfW, 0, 0]} renderOrder={24}>
+        <planeGeometry args={[stroke, height + stroke]} />
+        <meshBasicMaterial color={color} transparent opacity={borderOpacity} depthTest={false} depthWrite={false} toneMapped={false} />
+      </mesh>
+
+      {/* Center vertical guide tick while selected */}
+      {isSelected && (
+        <mesh position={[0, 0, -0.002]} renderOrder={23}>
+          <planeGeometry args={[stroke * 0.5, height]} />
+          <meshBasicMaterial color="#38bdf8" transparent opacity={0.18} depthTest={false} depthWrite={false} toneMapped={false} />
+        </mesh>
+      )}
+
+      {/* 4 interactive corner resize handles */}
+      {isSelected && corners.map((c) => (
+        <group key={c.key} position={[c.x, c.y, 0.01]}>
+          {/* Dark outer ring */}
+          <mesh renderOrder={25}>
+            <planeGeometry args={[handleSize * 1.32, handleSize * 1.32]} />
+            <meshBasicMaterial color="#09090b" depthTest={false} depthWrite={false} toneMapped={false} />
+          </mesh>
+          {/* Crisp white inner grip (hit target slightly larger) */}
+          <mesh
+            renderOrder={26}
+            onPointerOver={(e) => {
+              e.stopPropagation();
+              document.body.style.cursor = c.cursor;
+            }}
+            onPointerOut={() => {
+              document.body.style.cursor = "auto";
+            }}
+            onPointerDown={(e) => onHandlePointerDown(e, c.key)}
+          >
+            <planeGeometry args={[handleSize * 1.0, handleSize * 1.0]} />
+            <meshBasicMaterial color="#ffffff" depthTest={false} depthWrite={false} toneMapped={false} />
+          </mesh>
+          {/* Invisible enlarged touch target for effortless mobile/mouse grab */}
+          <mesh
+            renderOrder={27}
+            onPointerOver={(e) => {
+              e.stopPropagation();
+              document.body.style.cursor = c.cursor;
+            }}
+            onPointerOut={() => {
+              document.body.style.cursor = "auto";
+            }}
+            onPointerDown={(e) => onHandlePointerDown(e, c.key)}
+          >
+            <planeGeometry args={[handleSize * 2.4, handleSize * 2.4]} />
+            <meshBasicMaterial transparent opacity={0} depthTest={false} depthWrite={false} />
+          </mesh>
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function ShirtModel({
+  color,
+  avatar,
+  text,
+  font,
+  fontSize,
+  zone,
+  printScale,
+  rawPrintScale,
+  size = "M",
+  garmentType = "OVERSIZED",
+  collarDistanceInches = 2.5,
+  isArtSelected,
+  onSelectArt,
+  onPrintScaleChange,
+  onCollarDistanceChange,
+  onDraggingChange,
+  interactiveEnabled = false,
+}) {
+  const { camera, gl } = useThree();
+  const artworkMeshRef = useRef();
+  const [isHovered, setIsHovered] = useState(false);
+
   const isOversized = garmentType !== "ROUND_NECK";
   const activeModelUrl = isOversized ? OVERSIZED_MODEL_URL : CLASSIC_MODEL_URL;
   const { scene } = useGLTF(activeModelUrl);
   const cloned = useMemo(() => scene.clone(true), [scene]);
 
-  // Center the model at the origin and scale it to fit the view.
   const { center, scale } = useMemo(() => {
     const box = new THREE.Box3().setFromObject(cloned);
-    const size = box.getSize(new THREE.Vector3());
+    const sz = box.getSize(new THREE.Vector3());
     const c = box.getCenter(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z) || 1;
+    const maxDim = Math.max(sz.x, sz.y, sz.z) || 1;
     return { center: c, scale: 2.4 / maxDim };
   }, [cloned]);
 
-  // ---- avatar image cache: don't refetch on every text keystroke ----
   const [avatarImg, setAvatarImg] = useState(null);
+  const [artAspect, setArtAspect] = useState(1);
+
   useEffect(() => {
     if (!avatar?.imageUrl) {
       setAvatarImg(null);
+      setArtAspect(1);
       return;
     }
     let cancelled = false;
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
-      if (!cancelled) setAvatarImg(img);
+      if (!cancelled) {
+        const nw = img.naturalWidth || img.width || 1024;
+        const nh = img.naturalHeight || img.height || 1024;
+        setArtAspect(nw / Math.max(1, nh));
+        setAvatarImg(img);
+      }
     };
     img.onerror = () => {
       if (!cancelled) setAvatarImg(null);
@@ -128,7 +247,6 @@ function ShirtModel({
     };
   }, [avatar?.imageUrl]);
 
-  // ---- avatar / graphic texture with full end-to-end canvas coverage ----
   const [avatarTex, setAvatarTex] = useState(null);
   useEffect(() => {
     if (!avatarImg) {
@@ -144,7 +262,6 @@ function ShirtModel({
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, 1024, 1024);
 
-    // Natural aspect ratio preserved, fitting 100% of the canvas end-to-end
     const naturalW = avatarImg.naturalWidth || avatarImg.width || 1024;
     const naturalH = avatarImg.naturalHeight || avatarImg.height || 1024;
     const aspect = naturalW / naturalH;
@@ -154,11 +271,9 @@ function ShirtModel({
     let drawY = 0;
 
     if (aspect > 1) {
-      // Wider than tall: fit full width (1024), center vertically
       drawH = Math.round(1024 / aspect);
       drawY = Math.round((1024 - drawH) / 2);
     } else {
-      // Taller than wide: fit full height (1024), center horizontally
       drawW = Math.round(1024 * aspect);
       drawX = Math.round((1024 - drawW) / 2);
     }
@@ -176,7 +291,6 @@ function ShirtModel({
     });
   }, [avatarImg]);
 
-  // ---- text texture via CanvasTexture ----
   const [textTex, setTextTex] = useState(null);
   useEffect(() => {
     const hasText = !!(text && String(text).trim().length > 0);
@@ -248,7 +362,6 @@ function ShirtModel({
     return () => { cancelled = true; };
   }, [text, font, fontSize, color]);
 
-  // Apply the solid garment color to the fabric (matte finish)
   useEffect(() => {
     cloned.traverse((o) => {
       if (o.isMesh && o.material) {
@@ -286,35 +399,156 @@ function ShirtModel({
     ];
   }, [tf, chestWidthFactor, lengthFactor, chestDepthFactor, isOversized]);
 
-  // printScale: DTF size multiplier (0.4..4.0), isolated — scales decal planes
-  const ps = Math.max(0.4, Math.min(4.0, Number(printScale ?? 1) || 1));
+  const ps = visualScaleFactor(printScale);
   const hasTextTex = !!textTex;
   const hasAvatar = !!avatarTex;
 
-  // Decal planes scaled to cover full chest box end-to-end
   const avatarPlane = (hasTextTex ? tf.size * 0.72 : tf.size * 1.0) * ps;
   const textPlane = tf.size * 0.95 * ps;
 
+  // Tight bounding box hugging actual image aspect ratio
+  const boxW = artAspect >= 1 ? avatarPlane : avatarPlane * artAspect;
+  const boxH = artAspect >= 1 ? avatarPlane / artAspect : avatarPlane;
+
+  // Screen-space projection helper for smooth corner resizing
+  const startResizeDrag = useCallback((e) => {
+    if (!interactiveEnabled || !onPrintScaleChange || !artworkMeshRef.current) return;
+    e.stopPropagation();
+
+    const rect = gl.domElement.getBoundingClientRect();
+    const worldCenter = new THREE.Vector3();
+    artworkMeshRef.current.getWorldPosition(worldCenter);
+    const ndc = worldCenter.clone().project(camera);
+    const cx = rect.left + ((ndc.x + 1) / 2) * rect.width;
+    const cy = rect.top + ((-ndc.y + 1) / 2) * rect.height;
+
+    const startClientX = e.nativeEvent?.clientX ?? e.clientX;
+    const startClientY = e.nativeEvent?.clientY ?? e.clientY;
+    const startDist = Math.max(14, Math.hypot(startClientX - cx, startClientY - cy));
+    const startScale = Math.max(0.4, Math.min(2.0, Number(rawPrintScale ?? printScale ?? 1) || 1));
+
+    onDraggingChange?.(true);
+
+    const onMove = (ev) => {
+      const dist = Math.hypot(ev.clientX - cx, ev.clientY - cy);
+      const ratio = dist / startDist;
+      const next = Math.max(0.4, Math.min(2.0, Math.round(startScale * ratio * 20) / 20)); // snap 0.05 steps
+      onPrintScaleChange(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.cursor = "auto";
+      onDraggingChange?.(false);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }, [interactiveEnabled, onPrintScaleChange, gl, camera, rawPrintScale, printScale, onDraggingChange]);
+
+  // Smooth vertical drag directly on selected artwork
+  const startMoveDrag = useCallback((e) => {
+    if (!interactiveEnabled || !isArtSelected || !onCollarDistanceChange || !artworkMeshRef.current) return;
+    e.stopPropagation();
+
+    const rect = gl.domElement.getBoundingClientRect();
+    const pCenter = new THREE.Vector3();
+    artworkMeshRef.current.getWorldPosition(pCenter);
+    const pDown = pCenter.clone();
+    pDown.y -= tf.unitsPerInch * scale * lengthFactor;
+
+    const n0 = pCenter.clone().project(camera);
+    const n1 = pDown.clone().project(camera);
+    const y0 = rect.top + ((-n0.y + 1) / 2) * rect.height;
+    const y1 = rect.top + ((-n1.y + 1) / 2) * rect.height;
+    const pxPerInch = Math.max(10, Math.abs(y1 - y0));
+
+    const startClientY = e.nativeEvent?.clientY ?? e.clientY;
+    const startCollar = collarDistanceInches ?? 2.5;
+    let moved = false;
+
+    onDraggingChange?.(true);
+    document.body.style.cursor = "grabbing";
+
+    const onMove = (ev) => {
+      const dy = ev.clientY - startClientY;
+      if (!moved && Math.abs(dy) < 3) return;
+      moved = true;
+      const next = Math.max(1.5, Math.min(5.5, Math.round((startCollar + dy / pxPerInch) * 4) / 4));
+      onCollarDistanceChange(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.cursor = "auto";
+      onDraggingChange?.(false);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }, [interactiveEnabled, isArtSelected, onCollarDistanceChange, gl, camera, tf.unitsPerInch, scale, lengthFactor, collarDistanceInches, onDraggingChange]);
+
   return (
     <group scale={scale} position={[0, 0.1, 0]}>
-      {/* Real-world garment scaling */}
       <group scale={[chestWidthFactor, lengthFactor, chestDepthFactor]}>
         <primitive object={cloned} position={[-center.x, -center.y, -center.z]} />
       </group>
       <group position={outwardPos} rotation={tf.rotation}>
         {hasAvatar && (
-          <mesh position={[0, hasTextTex ? tf.size * 0.18 : 0, 0.02]} renderOrder={10}>
-            <planeGeometry args={[avatarPlane, avatarPlane]} />
-            <meshBasicMaterial
-              map={avatarTex}
-              transparent
-              alphaTest={0.02}
-              side={THREE.FrontSide}
-              depthWrite={false}
-              depthTest
-              toneMapped={false}
-            />
-          </mesh>
+          <group ref={artworkMeshRef} position={[0, hasTextTex ? tf.size * 0.18 : 0, 0.02]}>
+            <mesh
+              renderOrder={10}
+              onClick={(e) => {
+                if (!interactiveEnabled) return;
+                e.stopPropagation();
+                onSelectArt?.(true);
+              }}
+              onPointerOver={(e) => {
+                if (!interactiveEnabled) return;
+                e.stopPropagation();
+                setIsHovered(true);
+                document.body.style.cursor = isArtSelected ? "grab" : "pointer";
+              }}
+              onPointerOut={() => {
+                setIsHovered(false);
+                document.body.style.cursor = "auto";
+              }}
+              onPointerDown={(e) => {
+                if (interactiveEnabled && isArtSelected) {
+                  startMoveDrag(e);
+                }
+              }}
+            >
+              <planeGeometry args={[avatarPlane, avatarPlane]} />
+              <meshBasicMaterial
+                map={avatarTex}
+                transparent
+                alphaTest={0.02}
+                side={THREE.FrontSide}
+                depthWrite={false}
+                depthTest
+                toneMapped={false}
+              />
+            </mesh>
+
+            {interactiveEnabled && (
+              <SelectionOverlay
+                width={boxW}
+                height={boxH}
+                z={0.04}
+                isSelected={isArtSelected}
+                isHovered={isHovered}
+                handleScale={isOversized ? 1 : 3.2}
+                onHandlePointerDown={startResizeDrag}
+              />
+            )}
+          </group>
         )}
         {hasTextTex && (
           <mesh position={[0, hasAvatar ? -tf.size * 0.28 : 0, 0.06]} renderOrder={11}>
@@ -335,7 +569,7 @@ function ShirtModel({
   );
 }
 
-function CameraAndControls({ viewMode = "back" }) {
+function CameraAndControls({ viewMode = "back", enabled = true }) {
   const { camera } = useThree();
   const controlsRef = useRef();
 
@@ -354,6 +588,7 @@ function CameraAndControls({ viewMode = "back" }) {
   return (
     <OrbitControls
       ref={controlsRef}
+      enabled={enabled}
       enablePan={false}
       enableZoom
       minDistance={2.5}
@@ -421,17 +656,29 @@ export default function TshirtViewer({
   font,
   fontSize = 110,
   printScale = 1,
+  rawPrintScale,
+  sheetPreset = "A3",
+  printWidthInches,
   size = "M",
   garmentType = "ROUND_NECK",
   defaultView = "back",
   collarDistanceInches = 2.5,
-  onCollarDistanceChange
+  onCollarDistanceChange,
+  onPrintScaleChange,
+  onOpenCrop,
+  onResetTransform,
 }) {
   const sizeSpec = SIZE_SPECS[size] || SIZE_SPECS.M;
   const isOversized = garmentType !== "ROUND_NECK";
   const garmentProfile = GARMENT_PROFILES[garmentType] || (isOversized ? GARMENT_PROFILES.OVERSIZED : GARMENT_PROFILES.ROUND_NECK);
   const isBackZone = zone?.id === "BACK_FULL" || zone?.id === "BACK_PRINT" || !zone?.id;
   const [viewMode, setViewMode] = useState(defaultView || (isBackZone ? "back" : "front"));
+
+  const [isArtSelected, setIsArtSelected] = useState(false);
+  const [isDraggingArt, setIsDraggingArt] = useState(false);
+
+  const interactiveEnabled = !!(avatar && (onPrintScaleChange || onCollarDistanceChange));
+  const effectiveRawScale = Math.max(0.4, Math.min(2.0, Number(rawPrintScale ?? printScale ?? 1) || 1));
 
   useEffect(() => {
     if (zone?.id === "CHEST_CENTER" || zone?.id === "POCKET_LEFT") {
@@ -441,14 +688,37 @@ export default function TshirtViewer({
     }
   }, [zone?.id]);
 
+  // Clear selection if artwork is removed
+  useEffect(() => {
+    if (!avatar) {
+      setIsArtSelected(false);
+      setIsDraggingArt(false);
+    }
+  }, [avatar]);
+
+  // Press Escape to exit resize mode
+  useEffect(() => {
+    if (!isArtSelected) return;
+    const onKey = (e) => {
+      if (e.key === "Escape") setIsArtSelected(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isArtSelected]);
+
   return (
-    <div className="relative grid aspect-[4/5] w-full place-items-center overflow-hidden rounded-[1.4rem] bg-[radial-gradient(circle_at_50%_30%,#ffffff_0%,#f2f2f5_55%,#d8d8de_100%)] shadow-[inset_0_0_80px_rgba(0,0,0,.08)]">
+    <div className="relative grid aspect-[4/5] w-full place-items-center overflow-hidden rounded-[1.4rem] bg-[radial-gradient(circle_at_50%_30%,#ffffff_0%,#f2f2f5_55%,#d8d8de_100%)] shadow-[inset_0_0_80px_rgba(0,0,0,.08)] select-none">
       <WebGLErrorBoundary>
         <Canvas
           camera={{ position: [0, 0, -4.2], fov: 42 }}
           dpr={[1, 1.5]}
           gl={{ antialias: true, alpha: true, powerPreference: "default", preserveDrawingBuffer: false }}
           style={{ position: "absolute", inset: 0 }}
+          onPointerMissed={() => {
+            if (isArtSelected && !isDraggingArt) {
+              setIsArtSelected(false);
+            }
+          }}
           onCreated={({ gl }) => {
             const canvas = gl.domElement;
             canvas.addEventListener("webglcontextlost", (e) => {
@@ -471,11 +741,17 @@ export default function TshirtViewer({
               fontSize={fontSize}
               zone={zone}
               printScale={printScale}
+              rawPrintScale={effectiveRawScale}
               size={size}
               garmentType={garmentType}
               collarDistanceInches={collarDistanceInches}
+              isArtSelected={isArtSelected}
+              onSelectArt={setIsArtSelected}
+              onPrintScaleChange={onPrintScaleChange}
+              onCollarDistanceChange={onCollarDistanceChange}
+              onDraggingChange={setIsDraggingArt}
+              interactiveEnabled={interactiveEnabled}
             />
-            {/* Floor shadow lowered to -1.25 to prevent waist/hem intersection reflection */}
             <ContactShadows
               position={[0, -1.25, 0]}
               opacity={0.38}
@@ -485,12 +761,12 @@ export default function TshirtViewer({
               color="#000000"
             />
           </Suspense>
-          <CameraAndControls viewMode={viewMode} />
+          <CameraAndControls viewMode={viewMode} enabled={!isDraggingArt} />
         </Canvas>
       </WebGLErrorBoundary>
 
       {/* Top Left: Fit Spec Badge */}
-      <div className="absolute left-4 top-4 rounded-lg border border-black/10 bg-white/70 px-3 py-1.5 text-[11px] font-medium tracking-wide text-zinc-700 backdrop-blur shadow-sm flex items-center gap-1.5 z-10">
+      <div className="absolute left-4 top-4 rounded-lg border border-black/10 bg-white/75 px-3 py-1.5 text-[11px] font-medium tracking-wide text-zinc-700 backdrop-blur shadow-sm flex items-center gap-1.5 z-10">
         <span className="inline-block h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
         <span>Fit: <strong className="font-semibold text-zinc-900">{sizeSpec.label}</strong> ({sizeSpec.chest}″) · {garmentProfile.label}</span>
       </div>
@@ -517,36 +793,111 @@ export default function TshirtViewer({
         </button>
       </div>
 
-      {/* On-Screen Graphic Vertical Position Nudge Pill */}
-      {avatar && onCollarDistanceChange && (
-        <div className="absolute left-4 bottom-4 flex items-center gap-2 rounded-xl border border-black/15 bg-white/90 px-3 py-1.5 backdrop-blur shadow-md z-10">
-          <span className="text-[10px] font-bold text-zinc-900 tracking-wider font-mono">
-            COLLAR: {(collarDistanceInches ?? 2.5).toFixed(1)}″
-          </span>
-          <div className="h-3.5 w-px bg-black/15" />
+      {/* Selected Artwork Floating Live-Resize / Crop Bar */}
+      {isArtSelected && avatar ? (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-black/20 bg-zinc-950/92 px-3 py-2 text-white shadow-2xl backdrop-blur-md max-w-[92%]">
+          <div className="flex items-center gap-1.5 pr-2 border-r border-white/15 text-[11px] font-mono">
+            <Move size={13} className="text-sky-400" />
+            <span className="font-bold text-white">
+              {printWidthInches ? `${printWidthInches.toFixed(1)}″` : `${Math.round(effectiveRawScale * 100)}%`}
+            </span>
+            <span className="text-zinc-400 hidden sm:inline">
+              · {Math.round(effectiveRawScale * 100)}% · {sheetPreset} · {(collarDistanceInches ?? 2.5).toFixed(1)}″
+            </span>
+          </div>
+
+          {onPrintScaleChange && (
+            <input
+              type="range"
+              min={0.4}
+              max={2.0}
+              step={0.05}
+              value={effectiveRawScale}
+              onChange={(e) => onPrintScaleChange(Number(e.target.value))}
+              className="w-20 sm:w-24 h-1.5 appearance-none rounded-full bg-white/20 accent-sky-400 cursor-pointer"
+              title="Resize artwork live on shirt"
+            />
+          )}
+
+          {onOpenCrop && (
+            <button
+              type="button"
+              onClick={onOpenCrop}
+              className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20 transition"
+              title="Crop or adjust framing"
+            >
+              <Crop size={12} />
+              <span>Crop</span>
+            </button>
+          )}
+
+          {onResetTransform && (
+            <button
+              type="button"
+              onClick={onResetTransform}
+              className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-white/20 transition"
+              title="Reset size & placement"
+            >
+              <RotateCcw size={12} />
+            </button>
+          )}
+
           <button
             type="button"
-            title="Move Graphic Up (Closer to collar)"
-            onClick={() => onCollarDistanceChange(Math.max(1.5, Math.round(((collarDistanceInches ?? 2.5) - 0.25) * 100) / 100))}
-            className="grid h-5 w-5 place-items-center rounded bg-black/5 hover:bg-black hover:text-white text-zinc-800 text-[11px] font-bold transition shadow-xs"
+            onClick={() => setIsArtSelected(false)}
+            className="inline-flex items-center gap-1 rounded-lg bg-sky-400 px-2.5 py-1 text-[11px] font-bold text-black hover:bg-sky-300 transition"
           >
-            ▲
-          </button>
-          <button
-            type="button"
-            title="Move Graphic Down (Further from collar)"
-            onClick={() => onCollarDistanceChange(Math.min(5.5, Math.round(((collarDistanceInches ?? 2.5) + 0.25) * 100) / 100))}
-            className="grid h-5 w-5 place-items-center rounded bg-black/5 hover:bg-black hover:text-white text-zinc-800 text-[11px] font-bold transition shadow-xs"
-          >
-            ▼
+            <Check size={12} />
+            <span>Done</span>
           </button>
         </div>
-      )}
+      ) : (
+        <>
+          {/* On-Screen Graphic Vertical Position & Quick Resize Nudge Pill */}
+          {avatar && onCollarDistanceChange && (
+            <div className="absolute left-4 bottom-4 flex items-center gap-2 rounded-xl border border-black/15 bg-white/90 px-3 py-1.5 backdrop-blur shadow-md z-10">
+              <span className="text-[10px] font-bold text-zinc-900 tracking-wider font-mono">
+                COLLAR: {(collarDistanceInches ?? 2.5).toFixed(1)}″
+              </span>
+              <div className="h-3.5 w-px bg-black/15" />
+              <button
+                type="button"
+                title="Move Graphic Up (Closer to collar)"
+                onClick={() => onCollarDistanceChange(Math.max(1.5, Math.round(((collarDistanceInches ?? 2.5) - 0.25) * 100) / 100))}
+                className="grid h-5 w-5 place-items-center rounded bg-black/5 hover:bg-black hover:text-white text-zinc-800 text-[11px] font-bold transition"
+              >
+                ▲
+              </button>
+              <button
+                type="button"
+                title="Move Graphic Down (Further from collar)"
+                onClick={() => onCollarDistanceChange(Math.min(5.5, Math.round(((collarDistanceInches ?? 2.5) + 0.25) * 100) / 100))}
+                className="grid h-5 w-5 place-items-center rounded bg-black/5 hover:bg-black hover:text-white text-zinc-800 text-[11px] font-bold transition"
+              >
+                ▼
+              </button>
+              {interactiveEnabled && (
+                <>
+                  <div className="h-3.5 w-px bg-black/15 hidden sm:block" />
+                  <button
+                    type="button"
+                    onClick={() => setIsArtSelected(true)}
+                    className="hidden sm:inline-flex items-center gap-1 rounded-md bg-black px-2 py-0.5 text-[10px] font-bold text-white hover:bg-zinc-800 transition"
+                    title="Resize or crop directly on the shirt"
+                  >
+                    Resize
+                  </button>
+                </>
+              )}
+            </div>
+          )}
 
-      {/* Subtle Hint */}
-      <div className="absolute bottom-4 right-4 rounded-lg border border-black/10 bg-white/60 px-2.5 py-1 text-[9px] uppercase tracking-wider text-zinc-600 backdrop-blur pointer-events-none">
-        Drag to rotate 360°
-      </div>
+          {/* Subtle Hint */}
+          <div className="absolute bottom-4 right-4 rounded-lg border border-black/10 bg-white/70 px-2.5 py-1 text-[9px] uppercase tracking-wider text-zinc-700 backdrop-blur pointer-events-none z-10">
+            {interactiveEnabled ? "Click graphic to resize · Drag tee to rotate" : "Drag to rotate 360°"}
+          </div>
+        </>
+      )}
     </div>
   );
 }

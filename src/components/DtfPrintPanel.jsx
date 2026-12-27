@@ -1,6 +1,6 @@
 import { useMemo, useState, useEffect } from "react";
-import { ChevronDown, ChevronUp, Download, Loader2, Sliders, UploadCloud, X } from "lucide-react";
-import { SHEET_PRESETS, computePrintWidthInches, hexToHue, hueToHex, validateHex } from "../lib/dtfProcessor";
+import { ChevronDown, ChevronUp, Download, Loader2, Sliders, Sparkles, UploadCloud, X } from "lucide-react";
+import { DTF_PRESETS, SHEET_PRESETS, computePrintWidthInches, hexToHue, hueToHex, validateHex } from "../lib/dtfProcessor";
 import { api } from "../lib/api";
 import { getUser } from "../lib/storage";
 
@@ -14,14 +14,8 @@ export default function DtfPrintPanel(p) {
   const sheet = SHEET_PRESETS[sheetId] || SHEET_PRESETS.A3;
   const wIn = computePrintWidthInches(sheetId, scale);
 
-  // Collapsible quality settings — preserve user's expansion state across navigation
-  const [isExpanded, setIsExpanded] = useState(() => {
-    if (p.value?.isAdvancedExpanded !== undefined) return !!p.value.isAdvancedExpanded;
-    const hasCustomKnockout = p.value?.stripColorHex && p.value.stripColorHex !== "#ffffff";
-    const hasCustomSens = p.value?.stripSensitivity !== undefined && p.value.stripSensitivity !== 30;
-    const hasCustomSoftness = p.value?.halftoneDensity !== undefined && p.value.halftoneDensity > 0;
-    return !!(hasCustomKnockout || hasCustomSens || hasCustomSoftness);
-  });
+  // Collapsible quality settings — stay clean & collapsed by default unless user explicitly opens them
+  const [isExpanded, setIsExpanded] = useState(() => !!p.value?.isAdvancedExpanded);
 
   useEffect(() => {
     if (p.value?.isAdvancedExpanded !== undefined) {
@@ -188,6 +182,115 @@ export default function DtfPrintPanel(p) {
           </div>
         )}
 
+        {/* 1-Click Smart Print Presets */}
+        {p.hasSource && (
+          <div className="rounded-xl border border-white/15 bg-white/[0.03] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Sparkles size={13} className="text-sky-400" />
+                <span className="text-xs font-semibold text-white">Smart DTF Presets</span>
+              </div>
+              {p.activeGarmentName && (
+                <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-mono text-zinc-400">
+                  {p.activeGarmentName}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-5">
+              {DTF_PRESETS.map((preset) => {
+                const isActive = (p.value.activePreset || "auto") === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={preset.description}
+                    onClick={() => {
+                      if (preset.id === "auto") {
+                        p.onRunAutoPreset?.();
+                      } else if (preset.id === "vintage") {
+                        upd({
+                          stripSensitivity: preset.stripSensitivity,
+                          halftoneDensity: preset.halftoneDensity,
+                          activePreset: preset.id,
+                          manualOverride: true,
+                          presetReason: "Vintage distressed halftone softness applied"
+                        });
+                      } else if (preset.id === "solid") {
+                        upd({
+                          stripSensitivity: 0,
+                          halftoneDensity: 0,
+                          activePreset: preset.id,
+                          manualOverride: true,
+                          presetReason: "No background knockout — crisp solid edges preserved"
+                        });
+                      } else {
+                        upd({
+                          stripColorHex: preset.stripColorHex,
+                          stripSensitivity: preset.stripSensitivity,
+                          halftoneDensity: preset.halftoneDensity,
+                          activePreset: preset.id,
+                          manualOverride: true,
+                          presetReason: preset.description
+                        });
+                      }
+                    }}
+                    className={`rounded-lg py-1.5 px-1 text-[10px] font-semibold leading-tight transition text-center ${
+                      isActive
+                        ? "bg-white text-black font-bold shadow-sm"
+                        : "bg-white/5 text-zinc-300 hover:text-white hover:bg-white/10 border border-white/10"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rounded-lg bg-black/40 border border-white/5 px-2.5 py-1.5 text-[10px] font-mono text-zinc-400 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+              <span>
+                {p.value.stripSensitivity > 0
+                  ? `BG ${String(p.value.stripColorHex || "#000000").toUpperCase()} (${p.value.stripSensitivity}%)`
+                  : "BG Keep Solid (0%)"}
+                {" · "}
+                {p.value.halftoneDensity > 0
+                  ? `Halftone ${p.value.halftoneDensity}%`
+                  : "Crisp Ink"}
+              </span>
+              {p.value.presetReason && (
+                <span className="text-emerald-400/90 truncate max-w-full">{p.value.presetReason}</span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* DTF Print Size (Synced live with interactive 3D corner resize) */}
+        {p.hasSource && (
+          <div className="rounded-xl border border-white/15 bg-white/[0.03] p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="grid h-5 w-5 place-items-center rounded bg-sky-500/15 text-sky-400 text-[10px] font-mono">⤢</span>
+                <span className="text-xs font-semibold text-white">Print Size</span>
+              </div>
+              <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-bold text-sky-300">
+                {wIn.toFixed(1)}″ wide · {Math.round(scale * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.4}
+              max={2.0}
+              step={0.05}
+              value={scale}
+              onChange={(e) => upd({ printScale: Number(e.target.value) })}
+              className="h-1.5 w-full appearance-none rounded-full bg-white/10 accent-sky-400 cursor-pointer"
+            />
+            <p className="text-[10px] text-zinc-500 font-mono">
+              Tip: Click the artwork on the 3D tee to drag-resize corners & move live.
+            </p>
+          </div>
+        )}
+
         {/* DTF Print Placement / Distance from Collar */}
         {p.hasSource && (
           <div className="rounded-xl border border-white/15 bg-white/[0.03] p-3.5 space-y-3">
@@ -315,14 +418,14 @@ export default function DtfPrintPanel(p) {
                   <div className="flex gap-2 mb-2">
                     <button 
                       type="button" 
-                      onClick={() => upd({ stripColorHex: "#ffffff" })} 
+                      onClick={() => upd({ stripColorHex: "#ffffff", activePreset: "custom", manualOverride: true, presetReason: "Manual white knockout" })} 
                       className={`flex-1 rounded-lg border py-1.5 text-xs font-medium transition ${p.value.stripColorHex === "#ffffff" ? "border-white bg-white/15 text-white" : "border-white/10 text-zinc-400"}`}
                     >
                       White (#FFF)
                     </button>
                     <button 
                       type="button" 
-                      onClick={() => upd({ stripColorHex: "#000000" })} 
+                      onClick={() => upd({ stripColorHex: "#000000", activePreset: "custom", manualOverride: true, presetReason: "Manual black knockout" })} 
                       className={`flex-1 rounded-lg border py-1.5 text-xs font-medium transition ${p.value.stripColorHex === "#000000" ? "border-white bg-white/15 text-white" : "border-white/10 text-zinc-400"}`}
                     >
                       Black (#000)
@@ -333,7 +436,7 @@ export default function DtfPrintPanel(p) {
                     min={0} 
                     max={360} 
                     value={hue} 
-                    onChange={e => upd({ stripColorHex: hueToHex(Number(e.target.value)) })} 
+                    onChange={e => upd({ stripColorHex: hueToHex(Number(e.target.value)), activePreset: "custom", manualOverride: true, presetReason: "Custom hue knockout" })} 
                     className="h-2 w-full appearance-none rounded-full cursor-pointer" 
                     style={{ background: "linear-gradient(90deg,#ff0000 0%,#ffff00 17%,#00ff00 33%,#00ffff 50%,#0000ff 67%,#ff00ff 83%,#ff0000 100%)" }} 
                   />
@@ -351,7 +454,7 @@ export default function DtfPrintPanel(p) {
                     max={100} 
                     step={1} 
                     value={p.value.stripSensitivity} 
-                    onChange={e => upd({ stripSensitivity: Number(e.target.value) })} 
+                    onChange={e => upd({ stripSensitivity: Number(e.target.value), activePreset: "custom", manualOverride: true, presetReason: "Custom knockout sensitivity" })} 
                     className="h-1 w-full appearance-none rounded-full bg-white/10 accent-white" 
                   />
                 </div>
@@ -368,7 +471,7 @@ export default function DtfPrintPanel(p) {
                     max={100} 
                     step={1} 
                     value={p.value.halftoneDensity} 
-                    onChange={e => upd({ halftoneDensity: Number(e.target.value) })} 
+                    onChange={e => upd({ halftoneDensity: Number(e.target.value), activePreset: "custom", manualOverride: true, presetReason: "Custom halftone softness" })} 
                     className="h-1 w-full appearance-none rounded-full bg-white/10 accent-white" 
                   />
                 </div>

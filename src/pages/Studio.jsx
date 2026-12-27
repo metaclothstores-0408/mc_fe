@@ -37,7 +37,13 @@ import {
   updateActiveStudioArtwork,
   createThumbnailDataUrl
 } from "../lib/storage";
-import { computePrintWidthInches, getSheetPreset, processDtfImage } from "../lib/dtfProcessor";
+import {
+  analyzeImageForDtfDefaults,
+  computePrintWidthInches,
+  getSheetPreset,
+  isDarkGarmentColor,
+  processDtfImage
+} from "../lib/dtfProcessor";
 import { api } from "../lib/api";
 
 const TshirtViewer = lazy(() => import("../components/TshirtViewer"));
@@ -65,13 +71,70 @@ export default function Studio({ addToCart, notify }) {
   const uploadedObjectUrlRef = useRef(null);
   const [dtf, setDtf] = useState({
     selectedSheetPreset: "A3",
-    stripColorHex: "#ffffff",
-    stripSensitivity: 30,
-    halftoneDensity: 0,
+    stripColorHex: "#000000", // Default matches Noir Black tee
+    stripSensitivity: 16,
+    halftoneDensity: 18,
     printScale: 1,
-    collarDistanceInches: 2.5
+    collarDistanceInches: 2.5,
+    activePreset: "auto",
+    manualOverride: false,
+    presetReason: "Auto-matched Noir Black tee"
   });
   const [processedUrl, setProcessedUrl] = useState(null);
+
+  const runAutoDtfAnalysis = async (sourceUrl, garmentHex = color.hex, showToast = false) => {
+    const targetSrc = sourceUrl || uploadedDataUrl || uploadedUrl;
+    if (!targetSrc) return;
+    try {
+      const rec = await analyzeImageForDtfDefaults(targetSrc, garmentHex);
+      setDtf((prev) => ({
+        ...prev,
+        stripColorHex: rec.stripColorHex,
+        stripSensitivity: rec.stripSensitivity,
+        halftoneDensity: rec.halftoneDensity,
+        activePreset: rec.presetId || "auto",
+        manualOverride: false,
+        presetReason: rec.summaryReason
+      }));
+      if (showToast && rec.summaryReason) {
+        notify(`Auto Smart: ${rec.summaryReason}`);
+      }
+    } catch (_) {}
+  };
+
+  const handleSelectColor = (nextColor) => {
+    setColor(nextColor);
+    const isDark = isDarkGarmentColor(nextColor.hex);
+    if (!dtf.manualOverride) {
+      if (uploadedDataUrl || uploadedUrl) {
+        // Re-calibrate halftone softness & background preset cleanly for the new tee color
+        setDtf((prev) => {
+          const nextStrip = isDark ? "#000000" : "#ffffff";
+          const nextHalftone = isDark ? (prev.halftoneDensity > 0 ? prev.halftoneDensity : 18) : 0;
+          const keepSolid = prev.stripSensitivity === 0;
+          return {
+            ...prev,
+            stripColorHex: keepSolid ? nextStrip : (prev.stripColorHex === "#000000" || prev.stripColorHex === "#ffffff" ? nextStrip : prev.stripColorHex),
+            halftoneDensity: nextHalftone,
+            activePreset: keepSolid ? "solid" : (isDark ? "black_tee" : "white_tee"),
+            presetReason: keepSolid
+              ? `Kept solid edges · ${nextHalftone > 0 ? nextHalftone + "% softness" : "crisp"} for ${nextColor.name}`
+              : `Auto-matched ${nextColor.name} (${isDark ? "black" : "white"} BG knockout)`
+          };
+        });
+        notify(`Auto-tuned DTF preset for ${nextColor.name}`);
+      } else {
+        setDtf((prev) => ({
+          ...prev,
+          stripColorHex: isDark ? "#000000" : "#ffffff",
+          stripSensitivity: 16,
+          halftoneDensity: isDark ? 18 : 0,
+          activePreset: "auto",
+          presetReason: `Auto-matched ${nextColor.name} tee`
+        }));
+      }
+    }
+  };
 
   // Crop Modal State & Raw File Tracking
   const [isCropModalOpen, setIsCropModalOpen] = useState(false);
@@ -193,6 +256,9 @@ export default function Studio({ addToCart, notify }) {
     setSelectedDrop(null);
     setArtMode("upload");
 
+    // Automatically inspect uploaded artwork and apply smart DTF defaults for active tee color
+    runAutoDtfAnalysis(url, color.hex, true);
+
     // Asynchronously stream full-resolution original to Cloudflare R2
     if (file) {
       api.uploadArtworkFile(file, "custom-uploads")
@@ -261,6 +327,11 @@ export default function Studio({ addToCart, notify }) {
       cropSourceData,
       cropSettings: settings
     });
+
+    // Re-analyze border on cropped frame so auto knockout adapts if framing changed
+    if (!dtf.manualOverride) {
+      runAutoDtfAnalysis(croppedDataUrl || newUrl, color.hex, false);
+    }
 
     notify("Framed to 1:1 boxy streetwear DTF cut.");
   };
@@ -332,6 +403,7 @@ export default function Studio({ addToCart, notify }) {
       } else {
         notify(`Loaded "${imgName}" into SHADE Atelier`);
       }
+      runAutoDtfAnalysis(artDataUrl, color.hex, false);
       return;
     }
 
@@ -593,11 +665,14 @@ export default function Studio({ addToCart, notify }) {
     // 3. Set DTF Parameters
     setDtf({
       selectedSheetPreset: item.selectedSheetPreset || "A3",
-      stripColorHex: item.stripColorHex || "#ffffff",
-      stripSensitivity: item.stripSensitivity ?? 30,
+      stripColorHex: item.stripColorHex || (isDarkGarmentColor(matchingColor.hex) ? "#000000" : "#ffffff"),
+      stripSensitivity: item.stripSensitivity ?? 16,
       halftoneDensity: item.halftoneDensity ?? 0,
       printScale: item.printScale ?? 1,
-      collarDistanceInches: item.collarDistanceInches ?? 2.5
+      collarDistanceInches: item.collarDistanceInches ?? 2.5,
+      activePreset: "custom",
+      manualOverride: true,
+      presetReason: `Loaded saved version (${item.designName})`
     });
 
     // 4. Set Image
@@ -755,7 +830,17 @@ export default function Studio({ addToCart, notify }) {
     setZone(zones[0]);
     setSelectedDrop(null);
     clearUpload();
-    setDtf({ selectedSheetPreset: "A3", stripColorHex: "#ffffff", stripSensitivity: 30, halftoneDensity: 0, printScale: 1 });
+    setDtf({
+      selectedSheetPreset: "A3",
+      stripColorHex: "#000000",
+      stripSensitivity: 16,
+      halftoneDensity: 18,
+      printScale: 1,
+      collarDistanceInches: 2.5,
+      activePreset: "auto",
+      manualOverride: false,
+      presetReason: "Auto-matched Noir Black tee"
+    });
   };
 
   return (
@@ -824,19 +909,28 @@ export default function Studio({ addToCart, notify }) {
                 font={viewerFont}
                 fontSize={120}
                 printScale={dtfSheetVisualScale}
+                rawPrintScale={dtf.printScale ?? 1}
+                sheetPreset={dtf.selectedSheetPreset}
+                printWidthInches={computePrintWidthInches(dtf.selectedSheetPreset, dtf.printScale ?? 1)}
                 size={size}
                 garmentType={garment.type}
                 collarDistanceInches={dtf.collarDistanceInches ?? 2.5}
                 onCollarDistanceChange={(val) => setDtf(prev => ({ ...prev, collarDistanceInches: val }))}
+                onPrintScaleChange={(val) => setDtf(prev => ({ ...prev, printScale: val }))}
+                onOpenCrop={artMode === "upload" && cropSourceData.src ? () => setIsCropModalOpen(true) : undefined}
+                onResetTransform={() => {
+                  setDtf(prev => ({ ...prev, printScale: 1, collarDistanceInches: 2.5 }));
+                  notify("Reset artwork size & placement");
+                }}
               />
             </Suspense>
 
-            {/* Bottom info bar */}
-            <div className="absolute bottom-4 left-4 right-4 flex items-center justify-between rounded-xl border border-black/10 bg-white/70 px-4 py-3 backdrop-blur shadow-sm">
-              <span className="text-xs font-medium text-zinc-800">
+            {/* Bottom info strip placed below 3D canvas so interactive resize controls never overlap */}
+            <div className="mt-3 flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-4 py-2.5">
+              <span className="text-xs font-medium text-zinc-300">
                 {garment.label} · {color.name} {!hasArt && "· Clean Blank"}
               </span>
-              <span className="text-xs font-bold text-zinc-950 font-mono">
+              <span className="text-xs font-bold text-white font-mono">
                 {money(total)}
               </span>
             </div>
@@ -936,7 +1030,7 @@ export default function Studio({ addToCart, notify }) {
                     <button
                       key={c.name}
                       type="button"
-                      onClick={() => setColor(c)}
+                      onClick={() => handleSelectColor(c)}
                       className={`flex items-center gap-3 rounded-xl border p-2.5 transition ${
                         color.name === c.name
                           ? "border-white bg-white/10 ring-1 ring-white/30"
@@ -1096,6 +1190,8 @@ export default function Studio({ addToCart, notify }) {
                     setIsCropModalOpen(true);
                   }
                 }}
+                activeGarmentName={color.name}
+                onRunAutoPreset={() => runAutoDtfAnalysis(uploadedUrl || uploadedDataUrl, color.hex, true)}
                 onSaveVersion={handleSaveVersion}
                 isSavingVersion={isSavingVersion}
                 suggestedVersionName={suggestedVersionName}
